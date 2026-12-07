@@ -157,12 +157,12 @@ const ProjectList = () => {
                 </div>
 
                 <div className="item-card-actions" onClick={e => e.stopPropagation()}>
-                  <button
+                  {/* <button
                     className="btn btn-secondary btn-sm"
                     onClick={() => navigate(`/projects/${project._id}`)}
                   >
                     <IoEyeOutline size={14} /> View
-                  </button>
+                  </button> */}
                   {role === 'project-manager' && (
                     <button
                       className="btn btn-danger btn-sm"

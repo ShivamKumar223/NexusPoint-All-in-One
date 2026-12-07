@@ -117,7 +117,7 @@ export const createMember = async (req, res) =>{
     {
         return res.status(409).json({
             success : false,
-            message : "User already exist"
+            message : "Member Id already exist !"
         })
     }
     else{

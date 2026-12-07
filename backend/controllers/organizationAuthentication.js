@@ -150,7 +150,7 @@ export const updatePassword = async (req, res) => {
         // 5. Update password
         // user.password = hashedPassword;
         // await user.save();
-        await Organization.findOneAndUpdate({ id: req.user.userId }, { password: hashedPassword })
+        await Organization.findByIdAndUpdate(req.user.organizationId, { password: hashedPassword })
 
         return res.status(200).json({
             success: true,

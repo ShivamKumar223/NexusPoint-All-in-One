@@ -100,7 +100,7 @@ const TeamList = () => {
       ) : (
         <div className="card-grid">
           {filtered.map(team => (
-            <div key={team._id} className="item-card">
+            <div onClick={() => navigate(`/teams/${team._id}`)} key={team._id} className="item-card" style={{cursor: 'pointer'}}>
               <div className="item-card-header">
                 <h3 className="item-card-title">{team.teamName}</h3>
                 <span className="badge badge-info"><IoPeopleOutline size={12} /> {team.members?.length || 0}</span>
@@ -123,12 +123,12 @@ const TeamList = () => {
                 </div>
               )}
               <div className="item-card-actions">
-                <button
+                {/* <button
                   className="btn btn-secondary btn-sm"
-                  onClick={() => navigate(`/teams/${team._id}`)}
+                  
                 >
                   <IoEyeOutline size={14} /> View
-                </button>
+                </button> */}
                 {role === 'project-manager' && (
                   <button className="btn btn-danger btn-sm" onClick={() => setDeleteId(team._id)}>
                     <IoTrashOutline size={14} /> Delete

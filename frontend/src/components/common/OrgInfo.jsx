@@ -19,8 +19,21 @@ const OrgInfo = () => {
       <div className="org-info-body">
         <div className="org-info-row">
           <span className="org-info-label"><IoBusiness size={14} /> Organization</span>
-          <span className="org-info-value">{user.organizationId.organizationName || 'N/A'}</span>
+          <span className="org-info-value">
+            {isMasterAdmin
+              ? (user.organizationName || 'N/A')
+              : (user.organizationId?.organizationName || user.organizationId || 'N/A')}
+          </span>
         </div>
+        <div className="org-info-row">
+          <span className="org-info-label"><IoBusiness size={14} /> Organization ID</span>
+          <span className="org-info-value org-info-monospace">
+            {isMasterAdmin
+              ? (user._id || user.id || 'N/A')
+              : (user.organizationId?._id || user.organizationId?.id || user.organizationId || 'N/A')}
+          </span>
+        </div>
+        
         {!isMasterAdmin && (
           <>
             <div className="org-info-row">

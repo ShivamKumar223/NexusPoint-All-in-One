@@ -125,11 +125,13 @@ const UserProfile = ({ onClose }) => {
               <span className="profile-field-value">{profile.organizationName}</span>
             </div>
           )}
-          {profile?.organizationId && (
+          {(profile?._id || profile?.organizationId) && (
             <div className="profile-field">
-              <span className="profile-field-label">Org ID</span>
-              <span className="profile-field-value mono" style={{ fontSize: '0.72rem' }}>
-                {String(profile.organizationId).substring(0, 20)}...
+              <span className="profile-field-label">Organization ID</span>
+              <span className="profile-field-value mono">
+                {isMasterAdmin
+                  ? (profile._id || profile.id)
+                  : (profile.organizationId?._id || profile.organizationId?.id || profile.organizationId)}
               </span>
             </div>
           )}
