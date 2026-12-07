@@ -24,7 +24,6 @@ Organization → Projects → Modules → Tasks
 
 Every piece of data is scoped to an organization (multi-tenant), and every API endpoint checks the caller's role before doing anything.
 
-Note : This project is still improving.
 ---
 
 ## ✨ Features
