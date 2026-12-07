@@ -1,6 +1,7 @@
 import ChatGroup from "../models/chatGroup.js";
 import ChatMessage from "../models/chatMessage.js";
 import Member from "../models/member.js";
+import Organization from "../models/organization.js";
 import Team from "../models/team.js";
 
 // Role hierarchy for group creation permissions
@@ -15,16 +16,67 @@ const ROLE_HIERARCHY = {
 };
 
 // Helper: get the user's ID — members have userId, master-admin has organizationId
-const getUserId = (user) => user.userId || user.organizationId;
+const getUserId = (user) => String(user.userId || user.organizationId);
+
+// Helper: format Organization as chat user object
+const formatOrgUser = (org) =>
+  org
+    ? {
+        _id: org._id,
+        name: org.ownerName,
+        memberId: "Master Admin",
+        role: "master-Admin",
+        designation: org.organizationName,
+        skills: [],
+      }
+    : null;
+
+// Helper: populate ChatGroup members and createdBy, including Master Admin (Organization)
+const populateGroupDoc = async (groupDoc, orgId) => {
+  const group = groupDoc.toObject ? groupDoc.toObject() : { ...groupDoc };
+  const rawMemberIds = (group.members || []).map((id) => id.toString());
+
+  const members = await Member.find({ _id: { $in: rawMemberIds } })
+    .select("name memberId role designation skills")
+    .lean();
+
+  if (rawMemberIds.includes(String(orgId))) {
+    const org = await Organization.findById(orgId)
+      .select("ownerName organizationName")
+      .lean();
+    if (org) members.push(formatOrgUser(org));
+  }
+  group.members = members;
+
+  if (group.createdBy) {
+    const creatorId = group.createdBy.toString();
+    if (creatorId === String(orgId)) {
+      const org = await Organization.findById(orgId)
+        .select("ownerName organizationName")
+        .lean();
+      if (org) group.createdBy = { _id: org._id, name: org.ownerName };
+    } else {
+      const creator = await Member.findById(creatorId).select("name").lean();
+      if (creator) group.createdBy = creator;
+    }
+  }
+
+  return group;
+};
 
 // Get all org members for contact list
 export const getAllMembers = async (req, res) => {
   try {
     const orgId = req.user.organizationId;
-    const members = await Member.find({ organizationId: orgId }).select(
-      "name memberId role designation skills"
-    );
-    res.status(200).json({ data: members });
+    const userId = getUserId(req.user);
+    const members = await Member.find({ organizationId: orgId })
+      .select("name memberId role designation skills")
+      .lean();
+    const org = await Organization.findById(orgId)
+      .select("ownerName organizationName")
+      .lean();
+    const list = org ? [formatOrgUser(org), ...members] : members;
+    res.status(200).json({ data: list, currentUserId: userId });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -37,7 +89,7 @@ export const getOrCreateDirectChat = async (req, res) => {
     const userId = getUserId(req.user);
     const orgId = req.user.organizationId;
 
-    if (userId === memberId) {
+    if (String(userId) === String(memberId)) {
       return res.status(400).json({ message: "Cannot chat with yourself" });
     }
 
@@ -46,15 +98,15 @@ export const getOrCreateDirectChat = async (req, res) => {
       organizationId: orgId,
       isDirectMessage: true,
       members: { $all: [userId, memberId], $size: 2 },
-    }).populate("members", "name memberId role designation skills");
+    });
 
     if (!chat) {
-      // Verify target member exists in same org
-      const targetMember = await Member.findOne({
-        _id: memberId,
-        organizationId: orgId,
-      });
-      if (!targetMember) {
+      // Verify target exists in same org (either Member or Organization Master Admin)
+      const isTargetOrg = String(memberId) === String(orgId);
+      const targetUser = isTargetOrg
+        ? await Organization.findById(orgId)
+        : await Member.findOne({ _id: memberId, organizationId: orgId });
+      if (!targetUser) {
         return res.status(404).json({ message: "Member not found" });
       }
 
@@ -64,13 +116,10 @@ export const getOrCreateDirectChat = async (req, res) => {
         members: [userId, memberId],
         createdBy: userId,
       });
-      chat = await ChatGroup.findById(chat._id).populate(
-        "members",
-        "name memberId role designation skills"
-      );
     }
 
-    res.status(200).json({ data: chat });
+    const populated = await populateGroupDoc(chat, orgId);
+    res.status(200).json({ data: populated });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -109,7 +158,7 @@ export const createGroup = async (req, res) => {
     }
 
     // Ensure creator is included
-    const allMembers = [...new Set([userId, ...memberIds])];
+    const allMembers = [...new Set([userId, ...memberIds.map(String)])];
 
     const group = await ChatGroup.create({
       organizationId: orgId,
@@ -121,10 +170,7 @@ export const createGroup = async (req, res) => {
       admins: [userId],
     });
 
-    const populated = await ChatGroup.findById(group._id).populate(
-      "members",
-      "name memberId role designation skills"
-    );
+    const populated = await populateGroupDoc(group, orgId);
 
     // Create system message
     await ChatMessage.create({
@@ -157,8 +203,8 @@ export const updateGroup = async (req, res) => {
 
     // Only creator or admins can update
     const isAdmin =
-      group.admins.some((a) => a.toString() === userId) ||
-      group.createdBy.toString() === userId;
+      (group.admins || []).some((a) => a.toString() === userId) ||
+      group.createdBy?.toString() === userId;
     if (!isAdmin)
       return res
         .status(403)
@@ -185,15 +231,13 @@ export const updateGroup = async (req, res) => {
           });
         }
       }
-      group.members = [...new Set([userId, ...memberIds])];
+      const creatorId = group.createdBy ? group.createdBy.toString() : userId;
+      group.members = [...new Set([creatorId, userId, ...memberIds.map(String)])];
     }
 
     await group.save();
 
-    const populated = await ChatGroup.findById(group._id).populate(
-      "members",
-      "name memberId role designation skills"
-    );
+    const populated = await populateGroupDoc(group, orgId);
 
     res.status(200).json({ data: populated });
   } catch (error) {
@@ -213,7 +257,7 @@ export const deleteGroup = async (req, res) => {
       return res.status(400).json({ message: "Cannot delete a direct chat" });
 
     // Only creator can delete
-    if (group.createdBy.toString() !== userId) {
+    if (group.createdBy?.toString() !== userId) {
       return res
         .status(403)
         .json({ message: "Only the group creator can delete it" });
@@ -233,20 +277,27 @@ export const deleteGroup = async (req, res) => {
 export const getMyChats = async (req, res) => {
   try {
     const userId = getUserId(req.user);
+    const orgId = req.user.organizationId;
 
     const chats = await ChatGroup.find({
+      organizationId: orgId,
       members: userId,
-    })
-      .populate("members", "name memberId role designation skills")
-      .populate("createdBy", "name")
-      .sort({ updatedAt: -1 });
+    }).sort({ updatedAt: -1 });
 
-    // Attach last message and unread count for each chat
+    // Attach populated members, last message and unread count for each chat
     const chatsWithMeta = await Promise.all(
       chats.map(async (chat) => {
+        const groupObj = await populateGroupDoc(chat, orgId);
+
         const lastMessage = await ChatMessage.findOne({ groupId: chat._id })
           .sort({ createdAt: -1 })
           .populate("sender", "name");
+
+        let lastSender = lastMessage?.sender || null;
+        if (lastMessage && !lastSender) {
+          const org = await Organization.findById(orgId).select("ownerName").lean();
+          if (org) lastSender = { _id: org._id, name: org.ownerName };
+        }
 
         const unreadCount = await ChatMessage.countDocuments({
           groupId: chat._id,
@@ -255,11 +306,11 @@ export const getMyChats = async (req, res) => {
         });
 
         return {
-          ...chat.toObject(),
+          ...groupObj,
           lastMessage: lastMessage
             ? {
                 content: lastMessage.content,
-                sender: lastMessage.sender,
+                sender: lastSender,
                 createdAt: lastMessage.createdAt,
                 messageType: lastMessage.messageType,
               }
@@ -269,7 +320,7 @@ export const getMyChats = async (req, res) => {
       })
     );
 
-    res.status(200).json({ data: chatsWithMeta });
+    res.status(200).json({ data: chatsWithMeta, currentUserId: userId });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -280,6 +331,7 @@ export const getMessages = async (req, res) => {
   try {
     const { groupId } = req.params;
     const userId = getUserId(req.user);
+    const orgId = req.user.organizationId;
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 50;
 
@@ -300,6 +352,24 @@ export const getMessages = async (req, res) => {
       .limit(limit)
       .populate("sender", "name memberId role designation");
 
+    // Fallback for messages sent by Master Admin (Organization)
+    let orgSender = null;
+    const normalized = await Promise.all(
+      messages.reverse().map(async (m) => {
+        const obj = m.toObject();
+        if (!obj.sender) {
+          if (!orgSender) {
+            const org = await Organization.findById(orgId)
+              .select("ownerName organizationName")
+              .lean();
+            orgSender = formatOrgUser(org);
+          }
+          obj.sender = orgSender;
+        }
+        return obj;
+      })
+    );
+
     // Mark messages as read
     await ChatMessage.updateMany(
       { groupId, readBy: { $ne: userId } },
@@ -307,7 +377,7 @@ export const getMessages = async (req, res) => {
     );
 
     res.status(200).json({
-      data: messages.reverse(),
+      data: normalized,
       pagination: {
         page,
         limit,
@@ -326,6 +396,7 @@ export const sendMessage = async (req, res) => {
     const { groupId } = req.params;
     const { content } = req.body;
     const userId = getUserId(req.user);
+    const orgId = req.user.organizationId;
 
     if (!content || !content.trim()) {
       return res.status(400).json({ message: "Message content is required" });
@@ -350,10 +421,18 @@ export const sendMessage = async (req, res) => {
     group.updatedAt = new Date();
     await group.save();
 
-    const populated = await ChatMessage.findById(message._id).populate(
+    let populated = await ChatMessage.findById(message._id).populate(
       "sender",
       "name memberId role designation"
     );
+
+    if (populated && !populated.sender) {
+      const org = await Organization.findById(orgId)
+        .select("ownerName organizationName")
+        .lean();
+      populated = populated.toObject();
+      populated.sender = formatOrgUser(org);
+    }
 
     res.status(201).json({ data: populated });
   } catch (error) {
@@ -366,6 +445,16 @@ export const getMemberDetail = async (req, res) => {
   try {
     const { memberId } = req.params;
     const orgId = req.user.organizationId;
+
+    if (String(memberId) === String(orgId)) {
+      const org = await Organization.findById(orgId)
+        .select("ownerName organizationName createdAt")
+        .lean();
+      if (!org) return res.status(404).json({ message: "Member not found" });
+      return res.status(200).json({
+        data: { ...formatOrgUser(org), createdAt: org.createdAt, teams: [] },
+      });
+    }
 
     const member = await Member.findOne({
       _id: memberId,

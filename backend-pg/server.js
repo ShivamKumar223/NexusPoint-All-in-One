@@ -41,9 +41,8 @@ const io = new Server(httpServer, { cors: corsOptions });
 // Socket.io auth middleware
 io.use((socket, next) => {
   try {
-    const token =
-      socket.handshake.auth?.token ||
-      socket.handshake.headers?.cookie?.split("token=")[1]?.split(";")[0];
+    const cookieToken = socket.handshake.headers?.cookie?.match(/(?:^|;\s*)token=([^;]+)/)?.[1];
+    const token = socket.handshake.auth?.token || cookieToken;
     if (!token) return next(new Error("Authentication error"));
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     socket.user = decoded;
@@ -56,10 +55,15 @@ io.use((socket, next) => {
 // Track online users
 const onlineUsers = new Map();
 
+// Master Admin uses negative orgId (-organizationId) in chat to avoid colliding with members.id
+const getSocketUserId = (user) =>
+  user.userId ? String(user.userId) : `-${user.organizationId}`;
+
 io.on("connection", (socket) => {
-  const userId = socket.user.userId || socket.user.organizationId;
+  const userId = getSocketUserId(socket.user);
   onlineUsers.set(userId, socket.id);
 
+  socket.emit("online-users", Array.from(onlineUsers.keys()));
   io.emit("user-online", userId);
 
   socket.on("join-chats", async (chatIds) => {
@@ -79,45 +83,66 @@ io.on("connection", (socket) => {
   // Send message via socket
   socket.on("send-message", async (data) => {
     try {
-      const { groupId, content } = data;
+      const { groupId, content } = data || {};
+      if (!groupId || !content || !content.trim()) return;
 
       // Verify membership
       const group = await queryOne(
-        `SELECT * FROM "chat_groups" WHERE "id" = $1 AND $2 = ANY("members")`,
-        [groupId, userId]
+        `SELECT * FROM "chat_groups" WHERE "id" = $1::bigint AND $2::bigint = ANY("members")`,
+        [String(groupId), userId]
       );
       if (!group) return;
 
       const message = await queryOne(
         `INSERT INTO "chat_messages" ("groupId","senderId","content","messageType","readBy")
-         VALUES ($1,$2,$3,'text',$4::bigint[]) RETURNING *`,
-        [groupId, userId, content.trim(), [userId]]
+         VALUES ($1::bigint,$2::bigint,$3,'text',$4::bigint[]) RETURNING *`,
+        [String(groupId), userId, content.trim(), [userId]]
       );
 
       await pool.query(
-        `UPDATE "chat_groups" SET "updatedAt" = NOW() WHERE "id" = $1`,
-        [groupId]
+        `UPDATE "chat_groups" SET "updatedAt" = NOW() WHERE "id" = $1::bigint`,
+        [String(groupId)]
       );
 
-      // Populate sender
-      const sender = await queryOne(
-        `SELECT "id","name","memberId","role","designation"
-         FROM "members" WHERE "id" = $1`,
-        [userId]
-      );
+      // Populate sender (handle Master Admin negative ID vs Member positive ID)
+      let sender = null;
+      if (userId.startsWith("-")) {
+        const org = await queryOne(
+          `SELECT "id","ownerName","organizationName" FROM "organizations" WHERE "id" = $1::bigint`,
+          [userId.slice(1)]
+        );
+        if (org) {
+          sender = {
+            id: userId,
+            _id: userId,
+            name: org.ownerName,
+            memberId: "Master Admin",
+            role: "master-Admin",
+            designation: org.organizationName,
+          };
+        }
+      } else {
+        const member = await queryOne(
+          `SELECT "id","name","memberId","role","designation"
+           FROM "members" WHERE "id" = $1::bigint`,
+          [userId]
+        );
+        sender = member ? addId(member) : null;
+      }
 
-      const msgJson = addId({ ...message, sender: sender ? addId(sender) : null });
+      const msgJson = addId({ ...message, sender });
 
       // Emit to all members in the room
       io.to(String(groupId)).emit("message-received", msgJson);
 
       // Notify members not in the room
       (group.members || []).forEach((memberId) => {
-        if (memberId !== userId) {
-          const memberSocketId = onlineUsers.get(memberId);
+        const memberIdStr = String(memberId);
+        if (memberIdStr !== userId) {
+          const memberSocketId = onlineUsers.get(memberIdStr);
           if (memberSocketId) {
             io.to(memberSocketId).emit("new-message-notification", {
-              groupId,
+              groupId: String(groupId),
               message: msgJson,
             });
           }
@@ -130,16 +155,18 @@ io.on("connection", (socket) => {
 
   // Typing indicator
   socket.on("typing", (data) => {
+    if (!data?.groupId) return;
     socket.to(String(data.groupId)).emit("user-typing", {
-      groupId: data.groupId,
+      groupId: String(data.groupId),
       userId,
-      userName: socket.user.name,
+      userName: socket.user.name || socket.user.ownerName || "User",
     });
   });
 
   socket.on("stop-typing", (data) => {
+    if (!data?.groupId) return;
     socket.to(String(data.groupId)).emit("user-stop-typing", {
-      groupId: data.groupId,
+      groupId: String(data.groupId),
       userId,
     });
   });
@@ -148,19 +175,23 @@ io.on("connection", (socket) => {
   socket.on("mark-read", async (groupId) => {
     try {
       await pool.query(
-        `UPDATE "chat_messages" SET "readBy" = array_append("readBy", $1)
-         WHERE "groupId" = $2 AND NOT ("readBy" @> ARRAY[$1]::bigint[])`,
-        [parseInt(userId), parseInt(groupId)]
+        `UPDATE "chat_messages"
+         SET "readBy" = array_append(COALESCE("readBy", '{}'), $1::bigint)
+         WHERE "groupId" = $2::bigint
+           AND NOT (COALESCE("readBy", '{}') @> ARRAY[$1::bigint])`,
+        [userId, String(groupId)]
       );
-      socket.to(String(groupId)).emit("messages-read", { groupId, userId });
+      socket.to(String(groupId)).emit("messages-read", { groupId: String(groupId), userId });
     } catch (err) {
       // silent fail
     }
   });
 
   socket.on("disconnect", () => {
-    onlineUsers.delete(userId);
-    io.emit("user-offline", userId);
+    if (onlineUsers.get(userId) === socket.id) {
+      onlineUsers.delete(userId);
+      io.emit("user-offline", userId);
+    }
   });
 });
 

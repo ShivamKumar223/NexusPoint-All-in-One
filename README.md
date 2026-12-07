@@ -239,6 +239,7 @@ All routes are prefixed with `/api`. Everything except login and registration re
 ![PM Dashboard Page](image-5.png)
 ![Projects Page](image-6.png)
 ![Modules Page](image-7.png)
+![Chats Page](image-13.png)
 ![ToDo Page](image-8.png)
 ![Team Owner Dashboard](image-9.png)
 ![Team details page](image-10.png)

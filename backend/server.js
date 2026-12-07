@@ -17,6 +17,7 @@ import chatRoutes from "./routes/chatRoutes.js"
 
 import ChatMessage from "./models/chatMessage.js";
 import ChatGroup from "./models/chatGroup.js";
+import Organization from "./models/organization.js";
 
 dotenv.config();
 
@@ -45,8 +46,8 @@ const io = new Server(httpServer, {
 // Socket.io auth middleware — verify JWT from cookie
 io.use((socket, next) => {
   try {
-    const token = socket.handshake.auth?.token || 
-                  socket.handshake.headers?.cookie?.split("token=")[1]?.split(";")[0];
+    const cookieToken = socket.handshake.headers?.cookie?.match(/(?:^|;\s*)token=([^;]+)/)?.[1];
+    const token = socket.handshake.auth?.token || cookieToken;
     if (!token) return next(new Error("Authentication error"));
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     socket.user = decoded;
@@ -60,33 +61,35 @@ io.use((socket, next) => {
 const onlineUsers = new Map(); // userId -> socketId
 
 io.on("connection", (socket) => {
-  const userId = socket.user.userId || socket.user.organizationId;
+  const userId = String(socket.user.userId || socket.user.organizationId);
   onlineUsers.set(userId, socket.id);
 
-  // Broadcast online status
+  // Send currently online users to this socket, then broadcast online status
+  socket.emit("online-users", Array.from(onlineUsers.keys()));
   io.emit("user-online", userId);
 
   // Join all user's chat rooms
   socket.on("join-chats", async (chatIds) => {
     if (Array.isArray(chatIds)) {
-      chatIds.forEach((id) => socket.join(id));
+      chatIds.forEach((id) => socket.join(String(id)));
     }
   });
 
   // Join a specific chat room
   socket.on("join-room", (roomId) => {
-    socket.join(roomId);
+    socket.join(String(roomId));
   });
 
   // Leave a room
   socket.on("leave-room", (roomId) => {
-    socket.leave(roomId);
+    socket.leave(String(roomId));
   });
 
   // Send message via socket
   socket.on("send-message", async (data) => {
     try {
-      const { groupId, content } = data;
+      const { groupId, content } = data || {};
+      if (!groupId || !content || !content.trim()) return;
       
       // Verify membership
       const group = await ChatGroup.findOne({ _id: groupId, members: userId });
@@ -103,13 +106,28 @@ io.on("connection", (socket) => {
       group.updatedAt = new Date();
       await group.save();
 
-      const populated = await ChatMessage.findById(message._id).populate(
+      let populated = await ChatMessage.findById(message._id).populate(
         "sender",
         "name memberId role designation"
       );
 
+      // Fallback if sender is Master Admin (Organization)
+      if (populated && !populated.sender) {
+        const org = await Organization.findById(userId).select("ownerName organizationName");
+        populated = populated.toObject();
+        if (org) {
+          populated.sender = {
+            _id: org._id,
+            name: org.ownerName,
+            memberId: "Master Admin",
+            role: "master-Admin",
+            designation: org.organizationName,
+          };
+        }
+      }
+
       // Emit to all members in the room
-      io.to(groupId).emit("message-received", populated);
+      io.to(String(groupId)).emit("message-received", populated);
 
       // Notify members not in the room
       group.members.forEach((memberId) => {
@@ -118,7 +136,7 @@ io.on("connection", (socket) => {
           const memberSocketId = onlineUsers.get(memberIdStr);
           if (memberSocketId) {
             io.to(memberSocketId).emit("new-message-notification", {
-              groupId,
+              groupId: String(groupId),
               message: populated,
             });
           }
@@ -131,16 +149,18 @@ io.on("connection", (socket) => {
 
   // Typing indicator
   socket.on("typing", (data) => {
-    socket.to(data.groupId).emit("user-typing", {
-      groupId: data.groupId,
+    if (!data?.groupId) return;
+    socket.to(String(data.groupId)).emit("user-typing", {
+      groupId: String(data.groupId),
       userId,
-      userName: socket.user.name,
+      userName: socket.user.name || socket.user.ownerName || "User",
     });
   });
 
   socket.on("stop-typing", (data) => {
-    socket.to(data.groupId).emit("user-stop-typing", {
-      groupId: data.groupId,
+    if (!data?.groupId) return;
+    socket.to(String(data.groupId)).emit("user-stop-typing", {
+      groupId: String(data.groupId),
       userId,
     });
   });
@@ -152,15 +172,17 @@ io.on("connection", (socket) => {
         { groupId, readBy: { $ne: userId } },
         { $addToSet: { readBy: userId } }
       );
-      socket.to(groupId).emit("messages-read", { groupId, userId });
+      socket.to(String(groupId)).emit("messages-read", { groupId: String(groupId), userId });
     } catch (err) {
       // silent fail
     }
   });
 
   socket.on("disconnect", () => {
-    onlineUsers.delete(userId);
-    io.emit("user-offline", userId);
+    if (onlineUsers.get(userId) === socket.id) {
+      onlineUsers.delete(userId);
+      io.emit("user-offline", userId);
+    }
   });
 });
 

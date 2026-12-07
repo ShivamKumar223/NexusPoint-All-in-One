@@ -56,12 +56,18 @@ const formatChatTime = (dateStr) => {
   return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
 };
 
+const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+
 const ChatPage = () => {
   const { setActiveMenu } = useMenu();
   const { user, getRole } = useAuth();
   const { socket, isUserOnline, unreadCounts, clearUnread, setInitialUnreads } = useChat();
   const role = getRole();
-  const userId = user?.userId || user?._id;
+  const [userId, setUserId] = useState(() => user?.userId || user?._id);
+
+  useEffect(() => {
+    setUserId(user?.userId || user?._id);
+  }, [user]);
 
   const [chats, setChats] = useState([]);
   const [activeChat, setActiveChat] = useState(null);
@@ -98,6 +104,7 @@ const ChatPage = () => {
   const fetchChats = useCallback(async () => {
     try {
       const res = await API.get('/chat/conversations');
+      if (res.data.currentUserId) setUserId(res.data.currentUserId);
       setChats(res.data.data || []);
       if (res.data.data) setInitialUnreads(res.data.data);
     } catch (err) { console.error('Failed to fetch chats:', err); }
@@ -108,6 +115,7 @@ const ChatPage = () => {
   const fetchMembers = useCallback(async () => {
     try {
       const res = await API.get('/chat/members');
+      if (res.data.currentUserId) setUserId(res.data.currentUserId);
       setAllMembers(res.data.data || []);
     } catch (err) { console.error('Failed to fetch members:', err); }
   }, []);
@@ -119,48 +127,77 @@ const ChatPage = () => {
     if (!socket) return;
 
     const handleMessageReceived = (msg) => {
-      if (activeChat && msg.groupId === activeChat._id) {
-        setMessages(prev => [...prev, msg]);
+      if (activeChat && sameId(msg.groupId, activeChat._id)) {
+        setMessages(prev => prev.some(m => sameId(m._id, msg._id)) ? prev : [...prev, msg]);
         socket.emit('mark-read', activeChat._id);
+        clearUnread(activeChat._id);
       }
       // Update chat list with latest message
       setChats(prev => prev.map(c => {
-        if (c._id === msg.groupId) {
+        if (sameId(c._id, msg.groupId)) {
           return { ...c, lastMessage: { content: msg.content, sender: msg.sender, createdAt: msg.createdAt, messageType: msg.messageType }, updatedAt: msg.createdAt };
         }
         return c;
       }).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)));
     };
 
+    const handleNewNotification = (data) => {
+      if (activeChat && sameId(data.groupId, activeChat._id)) {
+        clearUnread(activeChat._id);
+      }
+      // If user isn't in this chat room yet (newly created DM/group), refresh list
+      setChats(prev => {
+        const exists = prev.some(c => sameId(c._id, data.groupId));
+        if (!exists) {
+          fetchChats();
+          return prev;
+        }
+        if (data.message) {
+          return prev.map(c =>
+            sameId(c._id, data.groupId)
+              ? { ...c, lastMessage: { content: data.message.content, sender: data.message.sender, createdAt: data.message.createdAt, messageType: data.message.messageType }, updatedAt: data.message.createdAt }
+              : c
+          ).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+        }
+        return prev;
+      });
+    };
+
     const handleTyping = (data) => {
-      if (activeChat && data.groupId === activeChat._id && data.userId !== userId) {
-        setTypingUsers(prev => ({ ...prev, [data.userId]: data.userName }));
+      if (activeChat && sameId(data.groupId, activeChat._id) && !sameId(data.userId, userId)) {
+        setTypingUsers(prev => ({ ...prev, [String(data.userId)]: data.userName || 'Someone' }));
       }
     };
 
     const handleStopTyping = (data) => {
+      if (activeChat && !sameId(data.groupId, activeChat._id)) return;
       setTypingUsers(prev => {
         const next = { ...prev };
-        delete next[data.userId];
+        delete next[String(data.userId)];
         return next;
       });
     };
 
     socket.on('message-received', handleMessageReceived);
+    socket.on('new-message-notification', handleNewNotification);
     socket.on('user-typing', handleTyping);
     socket.on('user-stop-typing', handleStopTyping);
 
     return () => {
       socket.off('message-received', handleMessageReceived);
+      socket.off('new-message-notification', handleNewNotification);
       socket.off('user-typing', handleTyping);
       socket.off('user-stop-typing', handleStopTyping);
     };
-  }, [socket, activeChat, userId]);
+  }, [socket, activeChat, userId, clearUnread, fetchChats]);
 
   // Join chat rooms
   useEffect(() => {
     if (!socket || chats.length === 0) return;
-    socket.emit('join-chats', chats.map(c => c._id));
+    const joinAll = () => socket.emit('join-chats', chats.map(c => c._id));
+    joinAll();
+    socket.on('connect', joinAll);
+    return () => socket.off('connect', joinAll);
   }, [socket, chats]);
 
   // Scroll to bottom on new messages
@@ -179,7 +216,7 @@ const ChatPage = () => {
     try {
       const res = await API.get(`/chat/messages/${chat._id}`);
       setMessages(res.data.data || []);
-      if (socket) {
+      if (socket && socket.connected) {
         socket.emit('join-room', chat._id);
         socket.emit('mark-read', chat._id);
       }
@@ -195,13 +232,19 @@ const ChatPage = () => {
     setMsgInput('');
     if (textareaRef.current) textareaRef.current.style.height = '40px';
 
-    if (socket) {
+    if (socket && socket.connected) {
       socket.emit('send-message', { groupId: activeChat._id, content });
       socket.emit('stop-typing', { groupId: activeChat._id });
     } else {
       try {
         const res = await API.post(`/chat/messages/${activeChat._id}`, { content });
-        setMessages(prev => [...prev, res.data.data]);
+        const msg = res.data.data;
+        setMessages(prev => prev.some(m => sameId(m._id, msg._id)) ? prev : [...prev, msg]);
+        setChats(prev => prev.map(c =>
+          sameId(c._id, activeChat._id)
+            ? { ...c, lastMessage: { content: msg.content, sender: msg.sender, createdAt: msg.createdAt, messageType: msg.messageType }, updatedAt: msg.createdAt }
+            : c
+        ).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)));
       } catch (err) { toast.error('Failed to send message'); }
     }
   };
@@ -214,7 +257,7 @@ const ChatPage = () => {
     el.style.height = '40px';
     el.style.height = Math.min(el.scrollHeight, 120) + 'px';
 
-    if (socket && activeChat) {
+    if (socket && socket.connected && activeChat) {
       socket.emit('typing', { groupId: activeChat._id });
       clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = setTimeout(() => {
@@ -233,7 +276,7 @@ const ChatPage = () => {
 
   // Start DM
   const startDirectMessage = async (memberId) => {
-    if (memberId === userId) return;
+    if (sameId(memberId, userId)) return;
     try {
       const res = await API.post(`/chat/direct/${memberId}`);
       const chat = res.data.data;
@@ -241,7 +284,7 @@ const ChatPage = () => {
       setShowMemberProfile(null);
       // Add to chats if not there
       setChats(prev => {
-        const exists = prev.find(c => c._id === chat._id);
+        const exists = prev.find(c => sameId(c._id, chat._id));
         if (exists) return prev;
         return [chat, ...prev];
       });
@@ -273,7 +316,7 @@ const ChatPage = () => {
   const handleUpdateGroup = async () => {
     if (!activeChat || !groupName.trim()) return;
     try {
-      await API.patch(`/chat/group/${activeChat._id}`, {
+      const res = await API.patch(`/chat/group/${activeChat._id}`, {
         groupName: groupName.trim(),
         description: groupDesc.trim(),
         memberIds: selectedMembers.map(m => m._id),
@@ -281,11 +324,8 @@ const ChatPage = () => {
       toast.success('Group updated!');
       setShowEditGroup(false);
       setShowGroupInfo(false);
+      if (res.data?.data) setActiveChat(res.data.data);
       fetchChats();
-      // Refresh active chat data
-      const res = await API.get('/chat/conversations');
-      const updated = (res.data.data || []).find(c => c._id === activeChat._id);
-      if (updated) setActiveChat(updated);
     } catch (err) { toast.error(err.response?.data?.message || 'Failed to update group'); }
   };
 
@@ -317,7 +357,7 @@ const ChatPage = () => {
     if (!activeChat) return;
     setGroupName(activeChat.groupName || '');
     setGroupDesc(activeChat.description || '');
-    setSelectedMembers(activeChat.members?.filter(m => m._id !== userId) || []);
+    setSelectedMembers(activeChat.members?.filter(m => !sameId(m._id, userId)) || []);
     setShowEditGroup(true);
     setShowGroupInfo(false);
   };
@@ -325,8 +365,8 @@ const ChatPage = () => {
   // Toggle member selection
   const toggleMember = (member) => {
     setSelectedMembers(prev => {
-      const exists = prev.find(m => m._id === member._id);
-      if (exists) return prev.filter(m => m._id !== member._id);
+      const exists = prev.find(m => sameId(m._id, member._id));
+      if (exists) return prev.filter(m => !sameId(m._id, member._id));
       return [...prev, member];
     });
   };
@@ -334,8 +374,7 @@ const ChatPage = () => {
   // Get chat display name
   const getChatName = (chat) => {
     if (chat.isDirectMessage) {
-      const other = chat.members?.find(m => m._id !== userId);
-      console.log("Hello", chat);
+      const other = chat.members?.find(m => !sameId(m._id, userId));
       return other?.name || 'Unknown';
     }
     return chat.groupName || (chat.isTeamChat ? `Team: ${chat.teamId}` : 'Group');
@@ -349,13 +388,13 @@ const ChatPage = () => {
   // Get other user in DM
   const getDMPartner = (chat) => {
     if (!chat.isDirectMessage) return null;
-    return chat.members?.find(m => m._id !== userId);
+    return chat.members?.find(m => !sameId(m._id, userId));
   };
 
   // Filter members by role hierarchy for group creation
   const getSelectableMembers = () => {
     const allowedRoles = ROLE_HIERARCHY[role] || [];
-    return allMembers.filter(m => m._id !== userId && allowedRoles.includes(m.role));
+    return allMembers.filter(m => !sameId(m._id, userId) && allowedRoles.includes(m.role));
   };
 
   // Filter chats by search
@@ -381,7 +420,7 @@ const ChatPage = () => {
 
   const typingText = Object.values(typingUsers).join(', ');
   const isGroupChat = activeChat && !activeChat.isDirectMessage;
-  const isCreator = activeChat?.createdBy?._id === userId || activeChat?.createdBy === userId;
+  const isCreator = sameId(activeChat?.createdBy?._id || activeChat?.createdBy, userId);
 
   if (loading) return <div className="spinner" />;
 
@@ -412,9 +451,9 @@ const ChatPage = () => {
             </div>
           ) : filteredChats.map(chat => {
             const partner = getDMPartner(chat);
-            const unread = unreadCounts[chat._id] || 0;
+            const unread = unreadCounts[String(chat._id)] || 0;
             return (
-              <li key={chat._id} className={`chat-list-item ${activeChat?._id === chat._id ? 'active' : ''}`} onClick={() => openChat(chat)}>
+              <li key={chat._id} className={`chat-list-item ${sameId(activeChat?._id, chat._id) ? 'active' : ''}`} onClick={() => openChat(chat)}>
                 <div className={`chat-avatar ${chat.isDirectMessage ? '' : chat.isTeamChat ? 'team-avatar' : 'group-avatar'}`}>
                   {getChatAvatar(chat)}
                   {partner && isUserOnline(partner._id) && <span className="online-dot" />}
@@ -425,7 +464,7 @@ const ChatPage = () => {
                     {chat.lastMessage
                       ? chat.lastMessage.messageType === 'system'
                         ? chat.lastMessage.content
-                        : `${chat.lastMessage.sender?._id === userId ? 'You' : chat.lastMessage.sender?.name || ''}: ${chat.lastMessage.content}`
+                        : `${sameId(chat.lastMessage.sender?._id, userId) ? 'You' : chat.lastMessage.sender?.name || ''}: ${chat.lastMessage.content}`
                       : 'No messages yet'}
                   </div>
                 </div>
@@ -494,7 +533,7 @@ const ChatPage = () => {
                     if (msg.messageType === 'system') {
                       return <div key={msg._id} className="message-system"><span>{msg.content}</span></div>;
                     }
-                    const isSent = msg.sender?._id === userId;
+                    const isSent = sameId(msg.sender?._id, userId);
                     return (
                       <div key={msg._id} className={`message-row ${isSent ? 'sent' : 'received'}`}>
                         <div className="message-bubble">
@@ -547,7 +586,7 @@ const ChatPage = () => {
               </div>
               <ul className="contact-list">
                 {allMembers
-                  .filter(m => m._id !== userId && m.name?.toLowerCase().includes(contactSearch.toLowerCase()))
+                  .filter(m => !sameId(m._id, userId) && m.name?.toLowerCase().includes(contactSearch.toLowerCase()))
                   .map(m => (
                     <li key={m._id} className="contact-item" onClick={() => startDirectMessage(m._id)}>
                       <div className="chat-avatar" style={{ width: 36, height: 36, fontSize: '0.85rem' }}>
@@ -601,7 +640,7 @@ const ChatPage = () => {
                 {getSelectableMembers()
                   .filter(m => m.name?.toLowerCase().includes(contactSearch.toLowerCase()))
                   .map(m => {
-                    const isSelected = selectedMembers.some(s => s._id === m._id);
+                    const isSelected = selectedMembers.some(s => sameId(s._id, m._id));
                     return (
                       <li key={m._id} className="contact-item" onClick={() => toggleMember(m)}>
                         <div className="chat-avatar" style={{ width: 32, height: 32, fontSize: '0.75rem' }}>{m.name?.charAt(0).toUpperCase()}</div>
@@ -651,8 +690,8 @@ const ChatPage = () => {
                       {m.name?.charAt(0).toUpperCase()}
                     </div>
                     <span className="group-member-name">
-                      {m.name}{m._id === userId ? ' (You)' : ''}
-                      {activeChat.admins?.some(a => (a._id || a) === m._id) && <span className="admin-badge">Admin</span>}
+                      {m.name}{sameId(m._id, userId) ? ' (You)' : ''}
+                      {activeChat.admins?.some(a => sameId(a._id || a, m._id)) && <span className="admin-badge">Admin</span>}
                     </span>
                     <span className="group-member-role">{ROLE_LABELS[m.role] || m.role}</span>
                   </li>
@@ -708,7 +747,7 @@ const ChatPage = () => {
                 {getSelectableMembers()
                   .filter(m => m.name?.toLowerCase().includes(contactSearch.toLowerCase()))
                   .map(m => {
-                    const isSelected = selectedMembers.some(s => s._id === m._id);
+                    const isSelected = selectedMembers.some(s => sameId(s._id, m._id));
                     return (
                       <li key={m._id} className="contact-item" onClick={() => toggleMember(m)}>
                         <div className="chat-avatar" style={{ width: 32, height: 32, fontSize: '0.75rem' }}>{m.name?.charAt(0).toUpperCase()}</div>
@@ -769,7 +808,7 @@ const ChatPage = () => {
               </div>
             </div>
             <div className="chat-modal-footer">
-              {memberDetail._id !== userId && (
+              {!sameId(memberDetail._id, userId) && (
                 <button className="btn btn-primary" onClick={() => startDirectMessage(memberDetail._id)}>
                   Send Message
                 </button>

@@ -1,15 +1,14 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import { useAuth } from './AuthContext';
+import API from '../api/axios';
 
 const ChatContext = createContext();
 
-// Use same base as axios but without /api
+// Derive socket URL directly from axios baseURL so REST and Socket always match
 const getSocketUrl = () => {
-  const base = 'https://nexuspoint-all-in-one.onrender.com';
-  // For local dev, uncomment below:
-  // const base = 'http://localhost:5000';
-  return base;
+  const baseURL = API.defaults.baseURL || 'http://localhost:5000/api';
+  return baseURL.replace(/\/api\/?$/, '');
 };
 
 export const ChatProvider = ({ children }) => {
@@ -42,22 +41,29 @@ export const ChatProvider = ({ children }) => {
       console.log('Chat socket connected');
     });
 
+    newSocket.on('online-users', (userIds) => {
+      if (Array.isArray(userIds)) {
+        setOnlineUsers(new Set(userIds.map(String)));
+      }
+    });
+
     newSocket.on('user-online', (userId) => {
-      setOnlineUsers(prev => new Set([...prev, userId]));
+      setOnlineUsers(prev => new Set([...prev, String(userId)]));
     });
 
     newSocket.on('user-offline', (userId) => {
       setOnlineUsers(prev => {
         const next = new Set(prev);
-        next.delete(userId);
+        next.delete(String(userId));
         return next;
       });
     });
 
     newSocket.on('new-message-notification', (data) => {
+      const gid = String(data.groupId);
       setUnreadCounts(prev => ({
         ...prev,
-        [data.groupId]: (prev[data.groupId] || 0) + 1,
+        [gid]: (prev[gid] || 0) + 1,
       }));
     });
 
@@ -83,7 +89,7 @@ export const ChatProvider = ({ children }) => {
   const clearUnread = useCallback((groupId) => {
     setUnreadCounts(prev => {
       const next = { ...prev };
-      delete next[groupId];
+      delete next[String(groupId)];
       return next;
     });
   }, []);
@@ -92,14 +98,14 @@ export const ChatProvider = ({ children }) => {
     const counts = {};
     chats.forEach(chat => {
       if (chat.unreadCount > 0) {
-        counts[chat._id] = chat.unreadCount;
+        counts[String(chat._id)] = chat.unreadCount;
       }
     });
     setUnreadCounts(counts);
   }, []);
 
   const isUserOnline = useCallback((userId) => {
-    return onlineUsers.has(userId);
+    return userId != null && onlineUsers.has(String(userId));
   }, [onlineUsers]);
 
   return (
